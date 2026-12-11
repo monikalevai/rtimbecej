@@ -160,13 +160,16 @@
   });
   requestAnimationFrame(frame);
 
-  /* ---------- muzika (Web Audio) ---------- */
+  /* ---------- muzika (Web Audio) ----------
+     Melodija se jednom, unapred, „snimi“ u zvučni zapis (OfflineAudioContext),
+     a zatim se samo pušta u krugu. Telefon tako ne računa zvuk uživo, pa nema krčanja. */
   var AC = window.AudioContext || window.webkitAudioContext;
-  if (!AC) return;
-  var ac = null, master = null, wet = null, timer = null, playing = false;
-  var nextBar = 0, bar = 0, step = 0;
-  var BAR = 3.6;                            /* sekundi po akordu */
-  /* originalna progresija u D-duru: D maj9, H min7, G maj7, A sus4 → A */
+  var OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!AC || !OAC) return;
+  var ac = null, master = null, src = null, playing = false, wantPlay = false;
+  var loopBuf = null, sparkBufs = [], rendering = false;
+  var RATE = 44100, BAR = 3.6, BARS = 8;    /* 8 akorda po 3,6 s = petlja od 28,8 s */
+  /* originalna progresija u D-duru: D maj9, H min7, G maj7, A sus4 */
   var CHORDS = [
     { pad: [50, 57, 62, 66, 69], bell: [74, 78, 81, 85, 86, 88] },
     { pad: [47, 54, 59, 62, 66], bell: [71, 74, 78, 81, 83, 86] },
@@ -175,97 +178,145 @@
   ];
   function hz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
 
-  function impulse(sec) {
-    var len = Math.round(ac.sampleRate * sec), buf = ac.createBuffer(2, len, ac.sampleRate);
-    for (var c = 0; c < 2; c++) {
-      var d = buf.getChannelData(c);
-      for (var i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.6);
-    }
-    return buf;
-  }
-  function setup() {
-    ac = new AC();
-    master = ac.createGain(); master.gain.value = 0; master.connect(ac.destination);
-    var comp = ac.createDynamicsCompressor(); comp.threshold.value = -20; comp.ratio.value = 3; comp.connect(master);
-    var rev = ac.createConvolver(); rev.buffer = impulse(4.2);
-    wet = ac.createGain(); wet.gain.value = 0.55; wet.connect(rev); rev.connect(comp);
-    dry = ac.createGain(); dry.gain.value = 0.6; dry.connect(comp);
-  }
-  var dry = null;
-
   /* „anđeoski“ hor: mekani detunirani tonovi sa sporim nastupom */
-  function pad(notes, t0, dur) {
-    var g = ac.createGain(), lp = ac.createBiquadFilter();
+  function pad(c, out, notes, t0, dur) {
+    var g = c.createGain(), lp = c.createBiquadFilter();
     lp.type = "lowpass"; lp.frequency.value = 1500; lp.Q.value = 0.3;
     g.gain.setValueAtTime(0, t0);
     g.gain.linearRampToValueAtTime(0.05, t0 + 1.4);
     g.gain.setValueAtTime(0.05, t0 + dur - 0.6);
     g.gain.linearRampToValueAtTime(0, t0 + dur + 1.2);
-    g.connect(lp); lp.connect(wet); lp.connect(dry);
+    g.connect(lp); out.forEach(function (o) { lp.connect(o); });
     notes.forEach(function (m) {
       [-7, 7].forEach(function (cents) {
-        var o = ac.createOscillator();
-        o.type = "triangle"; o.frequency.value = hz(m); o.detune.value = cents;
-        var og = ac.createGain(); og.gain.value = 0.5;
-        o.connect(og); og.connect(g);
-        o.start(t0); o.stop(t0 + dur + 1.3);
+        var o = c.createOscillator(), og = c.createGain();
+        o.type = "triangle"; o.frequency.value = hz(m); o.detune.value = cents; og.gain.value = 0.5;
+        o.connect(og); og.connect(g); o.start(t0); o.stop(t0 + dur + 1.3);
       });
     });
   }
   /* zvonce / celesta: sinusni ton sa neharmonijskim prizvucima i dugim zvonjenjem */
-  function bell(m, t0, vel) {
+  function bell(c, out, m, t0, vel) {
     var f = hz(m), parts = [[1, 1, 2.6], [2.76, 0.35, 1.4], [5.4, 0.16, 0.7], [8.93, 0.07, 0.4]];
     parts.forEach(function (p) {
-      var o = ac.createOscillator(), g = ac.createGain();
+      if (f * p[0] > RATE / 2.2) return;
+      var o = c.createOscillator(), g = c.createGain();
       o.type = "sine"; o.frequency.value = f * p[0];
       g.gain.setValueAtTime(0, t0);
       g.gain.linearRampToValueAtTime(0.11 * vel * p[1], t0 + 0.006);
       g.gain.exponentialRampToValueAtTime(0.0001, t0 + p[2]);
-      o.connect(g); g.connect(wet); g.connect(dry);
+      o.connect(g); out.forEach(function (d) { g.connect(d); });
       o.start(t0); o.stop(t0 + p[2] + 0.05);
     });
   }
-  /* raspored: osam koraka po akordu, nežni arpeđo sa pauzama */
+  function render(c) {                      /* novi i stari Safari */
+    return new Promise(function (res) {
+      c.oncomplete = function (e) { res(e.renderedBuffer); };
+      var pr = c.startRendering(); if (pr && pr.then) pr.then(res);
+    });
+  }
   var PATTERN = [0, 2, 1, 3, -1, 4, 2, 5];
-  function schedule() {
-    while (nextBar < ac.currentTime + 1.5) {
-      var ch = CHORDS[bar % CHORDS.length];
-      pad(ch.pad, nextBar, BAR);
+  function renderLoop() {
+    if (rendering || loopBuf) return;
+    rendering = true;
+    var TAIL = 5, L = BAR * BARS, n = Math.round(RATE * (L + TAIL));
+    var c = new OAC(2, n, RATE);
+    var comp = c.createDynamicsCompressor(); comp.threshold.value = -20; comp.ratio.value = 3; comp.connect(c.destination);
+    var ir = c.createBuffer(2, Math.round(RATE * 4.2), RATE);
+    for (var ch = 0; ch < 2; ch++) {
+      var d = ir.getChannelData(ch);
+      for (var i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 2.6);
+    }
+    var rev = c.createConvolver(); rev.buffer = ir; rev.connect(comp);
+    var wet = c.createGain(); wet.gain.value = 0.55; wet.connect(rev);
+    var dry = c.createGain(); dry.gain.value = 0.6; dry.connect(comp);
+    var out = [wet, dry];
+    for (var bar = 0; bar < BARS; bar++) {
+      var cd = CHORDS[bar % 4], t0 = bar * BAR;
+      pad(c, out, cd.pad, t0, BAR);
       for (var s = 0; s < 8; s++) {
         var idx = PATTERN[(s + (bar % 2) * 3) % 8];
         if (idx < 0 || (bar % 4 === 3 && s > 5)) continue;
-        bell(ch.bell[idx], nextBar + s * (BAR / 8) + (Math.random() * 0.02), 0.6 + Math.random() * 0.4);
+        bell(c, out, cd.bell[idx], t0 + s * (BAR / 8) + Math.random() * 0.02, 0.6 + Math.random() * 0.4);
       }
-      if (bar % 4 === 3) bell(ch.bell[5] + 12, nextBar + BAR * 0.82, 0.5);  /* svetlucanje na kraju fraze */
-      nextBar += BAR; bar++;
+      if (bar % 4 === 3) bell(c, out, cd.bell[5] + 12, t0 + BAR * 0.82, 0.5);
     }
+    render(c).then(function (buf) {
+      /* rep odjeka sa kraja se presavija na početak: petlja nema šav */
+      var len = Math.round(RATE * L), peak = 0, outBuf = new OAC(2, 1, RATE).createBuffer(2, len, RATE);
+      for (var ch = 0; ch < 2; ch++) {
+        var src0 = buf.getChannelData(ch), dst = outBuf.getChannelData(ch);
+        for (var i = 0; i < len; i++) dst[i] = src0[i] + (i + len < src0.length ? src0[i + len] : 0);
+        for (i = 0; i < len; i++) { var v = Math.abs(dst[i]); if (v > peak) peak = v; }
+      }
+      var k = peak > 0 ? 0.7 / peak : 1;
+      for (ch = 0; ch < 2; ch++) { var dd = outBuf.getChannelData(ch); for (i = 0; i < len; i++) dd[i] *= k; }
+      loopBuf = outBuf; rendering = false; btn.dataset.ready = "1";
+      renderSparkles();
+      if (wantPlay) begin();
+    });
   }
-  function sparkle() {                     /* kratko „cin“ na dodir dok muzika svira */
-    var t0 = ac.currentTime + 0.01, base = [86, 90, 93, 98][Math.floor(Math.random() * 4)];
-    bell(base, t0, 0.45); bell(base + 4, t0 + 0.07, 0.3); bell(base + 7, t0 + 0.14, 0.22);
+  function renderSparkles() {
+    [86, 90, 93].forEach(function (base) {
+      var c = new OAC(2, Math.round(RATE * 2.8), RATE), g = c.createGain();
+      g.gain.value = 0.9; g.connect(c.destination);
+      bell(c, [g], base, 0.01, 0.45); bell(c, [g], base + 4, 0.08, 0.3); bell(c, [g], base + 7, 0.15, 0.22);
+      render(c).then(function (b) { sparkBufs.push(b); });
+    });
+  }
+  /* zapis se pravi u pauzi posle učitavanja (posle intro animacije na početnoj) */
+  function idle(fn, ms) { setTimeout(function () { (window.requestIdleCallback || function (f) { f(); })(fn); }, ms); }
+  idle(renderLoop, document.documentElement.classList.contains("intro-on") ? 6000 : 2000);
+
+  function ensureCtx() {
+    if (ac) return;
+    try { ac = new AC({ latencyHint: "playback" }); } catch (e) { ac = new AC(); }
+    master = ac.createGain(); master.gain.value = 0; master.connect(ac.destination);
+  }
+  function begin() {                        /* pušta gotov zapis u krug */
+    if (!wantPlay || !loopBuf || src) return;
+    src = ac.createBufferSource(); src.buffer = loopBuf; src.loop = true;
+    src.connect(master); src.start();
+    master.gain.cancelScheduledValues(ac.currentTime);
+    master.gain.setValueAtTime(0, ac.currentTime);
+    master.gain.linearRampToValueAtTime(1, ac.currentTime + 2);
+  }
+  function setBtn(on) {
+    btn.classList.toggle("is-playing", on); btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.setAttribute("aria-label", on ? "Isključite praznični zvuk" : "Uključite praznični zvuk");
+  }
+  function sparkle() {                      /* kratko „cin“ na dodir dok muzika svira */
+    if (!sparkBufs.length || !src) return;
+    var s2 = ac.createBufferSource(), g = ac.createGain();
+    s2.buffer = sparkBufs[Math.floor(Math.random() * sparkBufs.length)];
+    g.gain.value = 0.8; s2.connect(g); g.connect(ac.destination); s2.start();
   }
   function start() {
-    if (!ac) setup();
-    if (ac.state === "suspended") ac.resume();
+    ensureCtx();
+    if (ac.state !== "running") ac.resume();
     if (playing) return;
-    playing = true;
-    nextBar = ac.currentTime + 0.05; bar = 0;
-    master.gain.cancelScheduledValues(ac.currentTime);
-    master.gain.setValueAtTime(master.gain.value, ac.currentTime);
-    master.gain.linearRampToValueAtTime(0.9, ac.currentTime + 2.5);
-    schedule(); timer = setInterval(schedule, 400);
-    btn.classList.add("is-playing"); btn.setAttribute("aria-pressed", "true");
-    btn.setAttribute("aria-label", "Isključite praznični zvuk");
+    playing = true; wantPlay = true; setBtn(true);
+    if (loopBuf) begin(); else renderLoop();
+  }
+  function release(fade) {
+    wantPlay = false;
+    if (!src) return;
+    var s3 = src; src = null;
+    var now = ac.currentTime;
+    master.gain.cancelScheduledValues(now);
+    master.gain.setValueAtTime(master.gain.value, now);
+    master.gain.linearRampToValueAtTime(0, now + fade);
+    try { s3.stop(now + fade + 0.05); } catch (e) {}
   }
   function stop() {
     if (!playing) return;
-    playing = false; clearInterval(timer);
-    master.gain.cancelScheduledValues(ac.currentTime);
-    master.gain.setValueAtTime(master.gain.value, ac.currentTime);
-    master.gain.linearRampToValueAtTime(0, ac.currentTime + 0.8);
-    setTimeout(function () { if (!playing && ac) ac.suspend(); }, 2600);
-    btn.classList.remove("is-playing"); btn.setAttribute("aria-pressed", "false");
-    btn.setAttribute("aria-label", "Uključite praznični zvuk");
+    playing = false; setBtn(false); release(0.8);
+    setTimeout(function () { if (!playing && ac) ac.suspend(); }, 1200);
+  }
+  function quiet() {                        /* odmah tišina (poziv, odlazak sa strane) */
+    if (!playing) return;
+    playing = false; setBtn(false); release(0.03);
+    setTimeout(function () { if (!playing && ac) ac.suspend(); }, 150);
   }
 
   /* ---------- dugme za zvuk ---------- */
@@ -298,23 +349,15 @@
   }
   /* poziv, WhatsApp, Viber, email i slanje forme: muzika se odmah gasi i ne pali se */
   var CONTACT = 'a[href^="tel:"],a[href^="viber:"],a[href^="mailto:"],a[href*="wa.me"],a[href*="whatsapp"],form button,form [type=submit]';
-  function quiet() {
-    if (!playing) return;
-    playing = false; clearInterval(timer);
-    master.gain.cancelScheduledValues(ac.currentTime);
-    master.gain.setValueAtTime(0, ac.currentTime);
-    ac.suspend();
-    btn.classList.remove("is-playing"); btn.setAttribute("aria-pressed", "false");
-    btn.setAttribute("aria-label", "Uključite praznični zvuk");
-  }
+  /* pointerdown samo gasi (kontakt); muzika se pali na pravi dodir/klik, ne na skrolovanje */
   document.addEventListener("pointerdown", function (e) {
-    var el = e.target.closest ? e.target : null;
-    if (el && el.closest(".xmas-btn")) return;
-    if (el && el.closest(CONTACT)) { hideHint(); quiet(); return; }
-    firstTouch();
+    if (e.target.closest && e.target.closest(CONTACT)) { hideHint(); quiet(); }
   }, true);
   document.addEventListener("click", function (e) {
-    if (e.target.closest && e.target.closest(CONTACT)) quiet();
+    var el = e.target.closest ? e.target : null;
+    if (el && el.closest(".xmas-btn")) return;
+    if (el && el.closest(CONTACT)) { quiet(); return; }
+    firstTouch();
   }, true);
 
   /* kad posetilac ode sa strane (poziv, drugi tab, zaključan telefon): pauza; po povratku nastavlja */
