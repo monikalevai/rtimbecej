@@ -349,10 +349,7 @@
   }
   /* poziv, WhatsApp, Viber, email i slanje forme: muzika se odmah gasi i ne pali se */
   var CONTACT = 'a[href^="tel:"],a[href^="viber:"],a[href^="mailto:"],a[href*="wa.me"],a[href*="whatsapp"],form button,form [type=submit]';
-  /* pointerdown samo gasi (kontakt); muzika se pali na pravi dodir/klik, ne na skrolovanje */
-  document.addEventListener("pointerdown", function (e) {
-    if (e.target.closest && e.target.closest(CONTACT)) { hideHint(); quiet(); }
-  }, true);
+  /* sve ide preko „click“: on se javlja samo na pravi dodir, nikad dok se skroluje */
   document.addEventListener("click", function (e) {
     var el = e.target.closest ? e.target : null;
     if (el && el.closest(".xmas-btn")) return;
