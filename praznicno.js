@@ -216,47 +216,82 @@
     });
   }
   var PATTERN = [0, 2, 1, 3, -1, 4, 2, 5];
+  /* uzorci: jedno zvonce (dva registra) i jedan ton hora, napravljeni jednom */
+  var samples = null;
+  function renderSamples() {
+    function one(len, draw) { var c = new OAC(1, Math.round(RATE * len), RATE); draw(c); return render(c); }
+    return Promise.all([
+      one(2.7, function (c) { bell(c, [c.destination], 76, 0, 1); }),
+      one(2.7, function (c) { bell(c, [c.destination], 90, 0, 1); }),
+      one(BAR + 1.6, function (c) {                     /* ton hora bez ovojnice, ovojnica se dodaje u petlji */
+        var lp = c.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 1500; lp.Q.value = 0.3; lp.connect(c.destination);
+        [-7, 7].forEach(function (cents) {
+          var o = c.createOscillator(), g = c.createGain();
+          o.type = "triangle"; o.frequency.value = hz(57); o.detune.value = cents; g.gain.value = 0.5;
+          o.connect(g); g.connect(lp); o.start(0);
+        });
+      })
+    ]).then(function (r) { samples = { bellLo: r[0], bellHi: r[1], pad: r[2] }; });
+  }
+  function play(c, buf, ref, m, t0, out, gainNode) {
+    var s = c.createBufferSource(); s.buffer = buf; s.playbackRate.value = Math.pow(2, (m - ref) / 12);
+    s.connect(gainNode || out); s.start(t0); return s;
+  }
+  var PATTERN = [0, 2, 1, 3, -1, 4, 2, 5];
   function renderLoop() {
     if (rendering || loopBuf) return;
     rendering = true;
-    var TAIL = 5, L = BAR * BARS, n = Math.round(RATE * (L + TAIL));
-    var c = new OAC(2, n, RATE);
-    var comp = c.createDynamicsCompressor(); comp.threshold.value = -20; comp.ratio.value = 3; comp.connect(c.destination);
-    var ir = c.createBuffer(2, Math.round(RATE * 4.2), RATE);
-    for (var ch = 0; ch < 2; ch++) {
-      var d = ir.getChannelData(ch);
-      for (var i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 2.6);
-    }
-    var rev = c.createConvolver(); rev.buffer = ir; rev.connect(comp);
-    var wet = c.createGain(); wet.gain.value = 0.55; wet.connect(rev);
-    var dry = c.createGain(); dry.gain.value = 0.6; dry.connect(comp);
-    var out = [wet, dry];
-    for (var bar = 0; bar < BARS; bar++) {
-      var cd = CHORDS[bar % 4], t0 = bar * BAR;
-      pad(c, out, cd.pad, t0, BAR);
-      for (var s = 0; s < 8; s++) {
-        var idx = PATTERN[(s + (bar % 2) * 3) % 8];
-        if (idx < 0 || (bar % 4 === 3 && s > 5)) continue;
-        bell(c, out, cd.bell[idx], t0 + s * (BAR / 8) + Math.random() * 0.02, 0.6 + Math.random() * 0.4);
+    (samples ? Promise.resolve() : renderSamples()).then(function () {
+      var TAIL = 4, L = BAR * BARS, n = Math.round(RATE * (L + TAIL));
+      var c = new OAC(2, n, RATE);
+      var ir = c.createBuffer(2, Math.round(RATE * 3.2), RATE);
+      for (var ch = 0; ch < 2; ch++) {
+        var d = ir.getChannelData(ch);
+        for (var i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 2.4);
       }
-      if (bar % 4 === 3) bell(c, out, cd.bell[5] + 12, t0 + BAR * 0.82, 0.5);
-    }
-    render(c).then(function (buf) {
+      var rev = c.createConvolver(); rev.buffer = ir; rev.connect(c.destination);
+      var bus = c.createGain(); bus.connect(c.destination);
+      var wet = c.createGain(); wet.gain.value = 0.55; bus.connect(wet); wet.connect(rev);
+      for (var bar = 0; bar < BARS; bar++) {
+        var cd = CHORDS[bar % 4], t0 = bar * BAR;
+        var pg = c.createGain();                        /* ovojnica hora za ovaj akord */
+        pg.gain.setValueAtTime(0, t0);
+        pg.gain.linearRampToValueAtTime(0.05, t0 + 1.4);
+        pg.gain.setValueAtTime(0.05, t0 + BAR - 0.6);
+        pg.gain.linearRampToValueAtTime(0, t0 + BAR + 1.2);
+        pg.connect(bus);
+        cd.pad.forEach(function (m) { play(c, samples.pad, 57, m, t0, bus, pg); });
+        var belln = function (m, t, vel) {
+          var g = c.createGain(); g.gain.value = vel; g.connect(bus);
+          if (m < 83) play(c, samples.bellLo, 76, m, t, bus, g); else play(c, samples.bellHi, 90, m, t, bus, g);
+        };
+        for (var s = 0; s < 8; s++) {
+          var idx = PATTERN[(s + (bar % 2) * 3) % 8];
+          if (idx < 0 || (bar % 4 === 3 && s > 5)) continue;
+          belln(cd.bell[idx], t0 + s * (BAR / 8) + Math.random() * 0.02, 0.6 + Math.random() * 0.4);
+        }
+        if (bar % 4 === 3) belln(cd.bell[5] + 12, t0 + BAR * 0.82, 0.5);
+      }
+      return render(c);
+    }).then(function (buf) {
       /* rep odjeka sa kraja se presavija na početak: petlja nema šav */
-      var len = Math.round(RATE * L), peak = 0, outBuf = new OAC(2, 1, RATE).createBuffer(2, len, RATE);
+      var len = Math.round(RATE * BAR * BARS), peak = 0, outBuf = new OAC(2, 1, RATE).createBuffer(2, len, RATE);
       for (var ch = 0; ch < 2; ch++) {
         var src0 = buf.getChannelData(ch), dst = outBuf.getChannelData(ch);
-        for (var i = 0; i < len; i++) dst[i] = src0[i] + (i + len < src0.length ? src0[i + len] : 0);
-        for (i = 0; i < len; i++) { var v = Math.abs(dst[i]); if (v > peak) peak = v; }
+        for (var i = 0; i < len; i++) { dst[i] = src0[i] + (i + len < src0.length ? src0[i + len] : 0); var v = dst[i] < 0 ? -dst[i] : dst[i]; if (v > peak) peak = v; }
       }
-      var k = peak > 0 ? 0.7 / peak : 1;
-      for (ch = 0; ch < 2; ch++) { var dd = outBuf.getChannelData(ch); for (i = 0; i < len; i++) dd[i] *= k; }
+      /* meka kompresija vrhova umesto kompresora, pa normalizacija */
+      var k = peak > 0 ? 1 / peak : 1;
+      for (ch = 0; ch < 2; ch++) {
+        var dd = outBuf.getChannelData(ch);
+        for (i = 0; i < len; i++) { var x = dd[i] * k * 1.6; dd[i] = 0.62 * x / (1 + Math.abs(x) * 0.6); }
+      }
       loopBuf = outBuf; rendering = false; btn.dataset.ready = "1";
-      renderSparkles();
       if (wantPlay) begin();
     });
   }
   function renderSparkles() {
+    if (sparkBufs.length) return;
     [86, 90, 93].forEach(function (base) {
       var c = new OAC(2, Math.round(RATE * 2.8), RATE), g = c.createGain();
       g.gain.value = 0.9; g.connect(c.destination);
@@ -266,7 +301,7 @@
   }
   /* zapis se pravi u pauzi posle učitavanja (posle intro animacije na početnoj) */
   function idle(fn, ms) { setTimeout(function () { (window.requestIdleCallback || function (f) { f(); })(fn); }, ms); }
-  idle(renderLoop, document.documentElement.classList.contains("intro-on") ? 6000 : 2000);
+  setTimeout(function () { renderSparkles(); renderLoop(); }, 200);
 
   function ensureCtx() {
     if (ac) return;
@@ -278,15 +313,15 @@
     src = ac.createBufferSource(); src.buffer = loopBuf; src.loop = true;
     src.connect(master); src.start();
     master.gain.cancelScheduledValues(ac.currentTime);
-    master.gain.setValueAtTime(0, ac.currentTime);
-    master.gain.linearRampToValueAtTime(1, ac.currentTime + 2);
+    master.gain.setValueAtTime(0.25, ac.currentTime);
+    master.gain.linearRampToValueAtTime(1, ac.currentTime + 0.9);
   }
   function setBtn(on) {
     btn.classList.toggle("is-playing", on); btn.setAttribute("aria-pressed", on ? "true" : "false");
     btn.setAttribute("aria-label", on ? "Isključite praznični zvuk" : "Uključite praznični zvuk");
   }
   function sparkle() {                      /* kratko „cin“ na dodir dok muzika svira */
-    if (!sparkBufs.length || !src) return;
+    if (!sparkBufs.length || !ac) return;
     var s2 = ac.createBufferSource(), g = ac.createGain();
     s2.buffer = sparkBufs[Math.floor(Math.random() * sparkBufs.length)];
     g.gain.value = 0.8; s2.connect(g); g.connect(ac.destination); s2.start();
@@ -296,7 +331,7 @@
     if (ac.state !== "running") ac.resume();
     if (playing) return;
     playing = true; wantPlay = true; setBtn(true);
-    if (loopBuf) begin(); else renderLoop();
+    if (loopBuf) begin(); else { renderSparkles(); renderLoop(); sparkle(); }
   }
   function release(fade) {
     wantPlay = false;
@@ -350,11 +385,29 @@
   /* poziv, WhatsApp, Viber, email i slanje forme: muzika se odmah gasi i ne pali se */
   var CONTACT = 'a[href^="tel:"],a[href^="viber:"],a[href^="mailto:"],a[href*="wa.me"],a[href*="whatsapp"],form button,form [type=submit]';
   /* sve ide preko „click“: on se javlja samo na pravi dodir, nikad dok se skroluje */
-  document.addEventListener("click", function (e) {
-    var el = e.target.closest ? e.target : null;
+  function onTap(e) {
+    var el = e.target && e.target.closest ? e.target : null;
     if (el && el.closest(".xmas-btn")) return;
     if (el && el.closest(CONTACT)) { quiet(); return; }
     firstTouch();
+  }
+  /* dodir: touchend radi i na iPhone-u (Safari ne javlja „click“ na običan tekst);
+     ako se prst pomerio više od 12 px, to je skrol i ne računa se */
+  var tx = 0, ty = 0, tt = 0, lastTouch = 0;
+  document.addEventListener("touchstart", function (e) {
+    var p = e.touches[0]; tx = p.clientX; ty = p.clientY; tt = Date.now();
+  }, { capture: true, passive: true });
+  document.addEventListener("touchend", function (e) {
+    var p = e.changedTouches[0];
+    if (Math.abs(p.clientX - tx) > 12 || Math.abs(p.clientY - ty) > 12 || Date.now() - tt > 700) return;
+    lastTouch = Date.now(); onTap(e);
+  }, { capture: true, passive: true });
+  document.addEventListener("click", function (e) {
+    if (Date.now() - lastTouch < 800) {            /* već obrađeno kao dodir */
+      if (e.target.closest && e.target.closest(CONTACT)) quiet();
+      return;
+    }
+    onTap(e);
   }, true);
 
   /* kad posetilac ode sa strane (poziv, drugi tab, zaključan telefon): pauza; po povratku nastavlja */
